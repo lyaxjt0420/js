@@ -1,0 +1,332 @@
+/*
+@name OPPO商城签到
+@type cron
+@cron 0 10 9 * * *
+*/
+const VERSION = "v1.2-loon";
+const STORE_KEY_CK = "oppo_ck";
+const DEFAULT_CONFIG = {
+  oppo_delay: [3, 8],
+  oppo_raffle_max: 20
+};
+
+const HOST = "https://hd.opposhop.cn";
+const API = "/api/cn/oapi/marketing";
+const SIGN_ACTIVITY = "2116078703745441792";
+let CREDITS_ADD = "1788913e6d9e4683b8b9ab0088733560";
+let CREDITS_DEDUCT = "d5e44c73030a4b1287bff7bfa3df0320";
+
+const TASK_ACTIVITIES = [
+  ["1919591795180969984", "【积分商城】任务"],
+  ["2109541068549922816", "11.11 省心焕新季-福利会场"],
+  ["2115337871702630400", "自在出发 尽兴开拍"],
+  ["2114637499455512576", "双11宠粉头条"],
+  ["2102679739289575424", "秋日限定学生组队"]
+];
+const KNOWN_RAFFLES = [
+  ["2109483209141129216", "11.11 省心焕新季-福利会场抽奖"],
+  ["2115336828990132224", "自在出发 尽兴开拍抽奖"],
+  ["2114563279899725824", "双11宠粉头条·1积分抽奖"],
+  ["2102655036441104384", "秋日限定学生组队抽奖"]
+];
+
+const UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) oppostore/500300 IOS/27.2 brand/iPhone model/iPhone17,1";
+const AUTO_TYPES = new Set([1, 2]);
+const TYPE_NAME = {
+  1: "浏览页面",2: "分享页面",3: "下单",4: "预约商品",5: "邀请",6: "购买",
+  7: "签到",13: "添加导购",14: "学生认证",15: "绑定手机",16: "填写收货地址",
+  17: "首单付费",22: "添加社群",30: "邀请绑定",31: "发布内容"
+};
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+function randInt(a, b) {
+  return a + Math.floor(Math.random() * (b - a + 1));
+}
+
+function getStore() {
+  const ckRaw = $persistentStore.read(STORE_KEY_CK) || "";
+  return { ckRaw };
+}
+
+function parseAccounts(ckRaw) {
+  const list = [];
+  const arr = ckRaw.split("||").map(s=>s.trim()).filter(Boolean);
+  for(let token of arr){
+    let realToken = "";
+    const m = token.match(/TOKENSID=([^;]+)/);
+    if(m) realToken = m[1].trim();
+    else if(/^TOKEN_/.test(token)) realToken = token;
+    else realToken = token;
+    if(!realToken) continue;
+    list.push({
+      cookie: `TOKENSID=${realToken}`,
+      token: realToken
+    })
+  }
+  return list;
+}
+
+function tokenExpiry(token){
+  try{
+    const part = token.replace(/^TOKEN_/,'').split(".");
+    if(part.length<2) return 0;
+    const json = JSON.parse(base64UrlDecode(part[1]));
+    return Number(json.exp)||0;
+  }catch(e){return 0;}
+}
+function base64UrlDecode(str) {
+  str = str.replace(/-/g, "+").replace(/_/g, "/");
+  while(str.length%4) str+="=";
+  return $base64.decode(str);
+}
+
+function buildHeaders(account){
+  return {
+    "User-Agent": UA,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh-Hans;q=0.9",
+    "Cookie": account.cookie,
+    "Referer": HOST+"/bp/b371ce270f7509f0",
+    "Origin": HOST
+  }
+}
+
+async function httpGet(url, headers){
+  return new Promise(resolve=>{
+    $httpClient.get({url, headers}, (err, resp, body)=>{
+      if(err) return resolve({error:err, json:null});
+      let json=null;
+      try{json=JSON.parse(body);}catch(e){}
+      resolve({status:resp.status, body, json});
+    })
+  })
+}
+async function httpPost(url, headers, bodyObj){
+  return new Promise(resolve=>{
+    $httpClient.post({
+      url, headers: {...headers, "Content-Type":"application/json"},
+      body: JSON.stringify(bodyObj)
+    },(err,resp,body)=>{
+      if(err) return resolve({error:err, json:null});
+      let json=null;
+      try{json=JSON.parse(body);}catch(e){}
+      resolve({status:resp.status, body, json});
+    })
+  })
+}
+
+function isDead(json){
+  if(!json) return false;
+  const code = Number(json.code||0);
+  const msg = (json.message||"").toLowerCase();
+  return code===401||code===403||/未登录|登录失效|token.*过期/.test(msg);
+}
+
+async function fetchProfile(acc){
+  const res = await httpGet(HOST+API+"/member/queryMemberCreditInfo", buildHeaders(acc));
+  const j = res.json;
+  if(!j || j.code!==200 || !j.data) return {ok:false, dead:isDead(j), msg:j?.message||"接口异常"};
+  if(j.data.login!==true) return {ok:false, dead:true, msg:"未登录"};
+  return {ok:true, nick:j.data.userNickName, amount:Number(j.data.amount||0), level:j.data.userLevel};
+}
+
+async function discoverCredits(acc){
+  try{
+    const res = await httpGet(HOST+"/bp/b371ce270f7509f0", buildHeaders(acc));
+    const text = res.body||"";
+    const a = text.match(/"creditsAddActionId":"([0-9a-f]{16,})"/);
+    const d = text.match(/"creditsDeductActionId":"([0-9a-f]{16,})"/);
+    if(a) CREDITS_ADD = a[1];
+    if(d) CREDITS_DEDUCT = d[1];
+  }catch(e){}
+}
+
+async function doSignIn(acc){
+  const resDetail = await httpGet(`${HOST}${API}/cumulativeSignIn/getSignInDetail?activityId=${SIGN_ACTIVITY}`, buildHeaders(acc));
+  const jd = resDetail.json;
+  if(!jd || jd.code!==200 || !jd.data) return {status:"fail", msg:"获取签到信息失败"};
+  const d = jd.data;
+  if(d.todaySignIn === true) return {status:"already", msg:"💤今日已签到", days:d.signInDayNum||0};
+
+  const resSign = await httpPost(`${HOST}${API}/cumulativeSignIn/signIn`, buildHeaders(acc), {
+    activityId:SIGN_ACTIVITY, creditsAddActionId:CREDITS_ADD, business:1
+  });
+  const js = resSign.json;
+  if(isDead(js)) return {status:"dead", msg:"🔑登录令牌失效"};
+  if(js&&js.code===200&&js.data){
+    const gain = Number(js.data.awardValue||0);
+    return {status:"ok", msg:`✅签到成功 +${gain}积分`, days:d.signInDayNum||0};
+  }
+  return {status:"fail", msg:`❌签到失败 ${js?.message||""}`};
+}
+
+async function queryTaskList(acc, actId){
+  const res = await httpGet(`${HOST}${API}/task/queryTaskList?activityId=${actId}&source=c`, buildHeaders(acc));
+  return res.json?.data||null;
+}
+async function checkCrowd(acc, actId, taskId){
+  const res = await httpGet(`${HOST}${API}/task/checkCrowd?activityId=${actId}&taskId=${taskId}`, buildHeaders(acc));
+  const j = res.json;
+  return !!(j&&j.code===200&&j.data?.result===true);
+}
+async function reportTask(acc, actId, taskId, taskType){
+  const res = await httpGet(`${HOST}${API}/taskReport/signInOrShareTask?taskId=${taskId}&activityId=${actId}&taskType=${taskType}`, buildHeaders(acc));
+  return {ok:!!(res.json&&res.json.code===200)};
+}
+async function receiveAward(acc, actId, taskId){
+  const url = `${HOST}${API}/task/receiveAward?taskId=${taskId}&activityId=${actId}&creditsAddActionId=${CREDITS_ADD}&business=1`;
+  const res = await httpGet(url, buildHeaders(acc));
+  const j = res.json;
+  if(j&&j.code===200&&j.data) return {ok:true, award:j.data};
+  return {ok:false};
+}
+
+async function runActivityTasks(acc, activityId){
+  const stat = {done:0,gain:0,raffles:new Set()};
+  const data = await queryTaskList(acc, activityId);
+  if(!data||!Array.isArray(data.taskDTOList)) return stat;
+  const list = data.taskDTOList.filter(t=>!t.taskEndTime||Number(t.taskEndTime)>Date.now());
+  const todo = list.filter(t=>t.taskStatus===1);
+  const claim = list.filter(t=>t.taskStatus===2);
+
+  for(const t of claim){
+    const r = await receiveAward(acc, activityId, t.taskId);
+    if(r.ok){
+      if(r.award.raffleId) stat.raffles.add(String(r.award.raffleId));
+      if(Number(r.award.awardType)===1) stat.gain += Number(r.award.awardValue||0);
+    }
+    await sleep(randInt(350,800));
+  }
+  for(const t of todo){
+    if(!AUTO_TYPES.has(t.taskType)) continue;
+    if(!(await checkCrowd(acc, activityId, t.taskId))) continue;
+    const rep = await reportTask(acc, activityId, t.taskId, t.taskType);
+    if(!rep.ok) continue;
+    await sleep(randInt(450,1000));
+    const rcv = await receiveAward(acc, activityId, t.taskId);
+    stat.done++;
+    if(rcv.ok){
+      if(rcv.award.raffleId) stat.raffles.add(String(rcv.award.raffleId));
+      if(Number(rcv.award.awardType)===1) stat.gain += Number(rcv.award.awardValue||0);
+    }
+    await sleep(randInt(550,1300));
+  }
+  return stat;
+}
+
+async function raffleCount(acc, actId){
+  const res = await httpGet(`${HOST}${API}/raffle/queryRaffleCount?activityId=${actId}`, buildHeaders(acc));
+  const j = res.json;
+  if(!j||j.code!==200) return -1;
+  return Number(j.data.count||0);
+}
+async function runRaffle(acc, actId, maxTimes){
+  const stat = {times:0,gain:0,prizes:[]};
+  let count = await raffleCount(acc, actId);
+  if(count<=0) return stat;
+  let guard=0;
+  while(count>0 && stat.times<maxTimes && guard<maxTimes+5){
+    guard++;
+    const res = await httpGet(`${HOST}${API}/raffle/clickRaffle?activityId=${actId}&creditsAddActionId=${CREDITS_ADD}&creditsDeductActionId=${CREDITS_DEDUCT}&business=1`, buildHeaders(acc));
+    const j = res.json;
+    if(!j||j.code!==200) break;
+    const q = j.data?.inspectionQualification||{};
+    const win = j.data?.raffleWinnerVO;
+    if(Number(q.code)===204&&!win) break;
+    if(win){
+      const prize = win.exhibitAwardName||win.awardName||"未知奖品";
+      stat.prizes.push(prize);
+      if(Number(win.awardType)===1) stat.gain += Number(win.awardValue||0);
+    }
+    stat.times++;
+    await sleep(randInt(800,1800));
+    count = await raffleCount(acc, actId);
+    if(count<0) break;
+  }
+  return stat;
+}
+
+async function handleSingleAccount(acc){
+  let output = "";
+  const exp = tokenExpiry(acc.token);
+  if(exp>0){
+    const leftDay = Math.floor((exp-Date.now())/86400000);
+    if(leftDay<0){
+      return {valid:false, text:"🔴令牌已过期，请重新抓取TOKENSID"};
+    }
+    output += `🔑令牌剩余 ${leftDay} 天\n`;
+  }
+
+  const prof = await fetchProfile(acc);
+  if(!prof.ok){
+    return {valid:false, text:`🔴账号异常：${prof.msg}`};
+  }
+  output += `👤账号：${prof.nick}  Lv.${prof.level}\n`;
+  output += `💎执行前积分：${prof.amount}\n`;
+
+  await discoverCredits(acc);
+  const signRet = await doSignIn(acc);
+  output += `📅签到：${signRet.msg}\n`;
+
+  const raffleIds = new Map();
+  let taskTotalGain = 0;
+  let taskDoneCnt = 0;
+  for(const [aid] of TASK_ACTIVITIES){
+    const s = await runActivityTasks(acc, aid);
+    taskDoneCnt += s.done;
+    taskTotalGain += s.gain;
+    for(const rid of s.raffles) raffleIds.set(rid, "");
+    await sleep(randInt(700,1500));
+  }
+  for(const [rid] of KNOWN_RAFFLES) if(!raffleIds.has(rid)) raffleIds.set(rid,"");
+
+  let raffleAllTimes = 0;
+  let raffleAllGain = 0;
+  let allPrize = [];
+  for(const [rid] of raffleIds){
+    const rs = await runRaffle(acc, rid, DEFAULT_CONFIG.oppo_raffle_max);
+    raffleAllTimes += rs.times;
+    raffleAllGain += rs.gain;
+    allPrize.push(...rs.prizes);
+    await sleep(randInt(900,1800));
+  }
+
+  output += `📋完成任务：${taskDoneCnt}个，任务获得+${taskTotalGain}积分\n`;
+  output += `🎰抽奖：${raffleAllTimes}次\n`;
+  output += `🏆中奖：${allPrize.length>0 ? allPrize.join("、"):"无"}\n`;
+
+  const afterProf = await fetchProfile(acc);
+  const afterPoint = afterProf.ok ? afterProf.amount : "获取失败";
+  output += `📊执行后积分：${afterPoint}\n`;
+  return {valid:true, text:output};
+}
+
+(async function main(){
+  const {ckRaw} = getStore();
+  if(!ckRaw){
+    $notification.post("OPPO商城签到","⚠️未配置CK","前往脚本-编辑持久存储，key:oppo_ck填入TOKEN");
+    $done();
+    return;
+  }
+  const accounts = parseAccounts(ckRaw);
+  if(accounts.length===0){
+    $notification.post("OPPO商城签到","⚠️CK解析失败","检查TOKEN格式");
+    $done();
+    return;
+  }
+
+  let notifyBody = "";
+  for(let idx=0; idx<accounts.length; idx++){
+    const res = await handleSingleAccount(accounts[idx]);
+    notifyBody += res.text;
+    if(idx !== accounts.length-1) notifyBody += "——————————\n";
+    await sleep(randInt(2000,3500));
+  }
+
+  console.log(notifyBody);
+  $notification.post("OPPO商城签到完成","📋执行报告",notifyBody);
+  // 必须！结束脚本，Loon状态变为已完成
+  $done();
+})();
